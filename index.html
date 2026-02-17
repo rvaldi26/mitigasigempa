@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🛡️ Monitor Gempa & GPS (HiveMQ Secure)</title>
+    
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/chart.js@4.4.0/dist/chart.umd.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+    
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+
+    <style>
+        /* Desain Modern & Gelap */
+        body { font-family: 'Inter', sans-serif; background: #0f172a; color: #f1f5f9; margin: 0; padding: 20px; }
+        
+        .header { display: flex; justify-content: space-between; align-items: center; background: #1e293b; padding: 15px 25px; border-radius: 12px; margin-bottom: 20px; border: 1px solid #334155; }
+        .status-badge { padding: 5px 12px; border-radius: 20px; font-weight: bold; font-size: 0.9rem; }
+        .connected { background: #059669; color: white; }
+        .disconnected { background: #dc2626; color: white; }
+        .connecting { background: #d97706; color: white; }
+
+        .grid-container { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 15px; margin-bottom: 20px; }
+        .card { background: #1e293b; padding: 20px; border-radius: 12px; text-align: center; border: 1px solid #334155; }
+        .card h3 { font-size: 0.85rem; color: #94a3b8; margin-bottom: 5px; }
+        .card .value { font-size: 1.8rem; font-weight: bold; }
+        
+        .danger-alert { background: rgba(220, 38, 38, 0.2); border: 1px solid #dc2626; animation: pulse 1s infinite; }
+        @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.5; } 100% { opacity: 1; } }
+
+        .main-layout { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
+        .panel { background: #1e293b; padding: 15px; border-radius: 12px; border: 1px solid #334155; }
+        #map { height: 400px; width: 100%; border-radius: 8px; }
+        
+        .log-box { height: 180px; overflow-y: auto; font-family: monospace; font-size: 0.8rem; background: #0f172a; padding: 10px; border-radius: 8px; margin-top: 10px; }
+        .log-item { margin-bottom: 4px; border-bottom: 1px solid #334155; padding-bottom: 2px; }
+
+        @media (max-width: 768px) { .main-layout { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <div>
+            <h2 style="margin:0;">📡 Dashboard Gempa & GPS</h2>
+            <small style="color:#94a3b8;">Broker: HiveMQ (SSL) | Topik: project/gempa/data</small>
+        </div>
+        <span id="mqttStatus" class="status-badge disconnected">Terputus</span>
+    </div>
+
+    <div class="grid-container">
+        <div class="card"><h3>SUHU</h3><div class="value" id="valTemp">-- °C</div></div>
+        <div class="card"><h3>KELEMBABAN</h3><div class="value" id="valHum">-- %</div></div>
+        <div class="card" id="cardVib"><h3>STATUS GETARAN</h3><div class="value" id="valVib">AMAN</div></div>
+        <div class="card"><h3>SATELIT GPS</h3><div class="value" id="valSat">0</div></div>
+    </div>
+
+    <div class="main-layout">
+        <div class="panel">
+            <h3 style="margin-top:0;">📍 Lokasi Realtime</h3>
+            <div id="map"></div>
+        </div>
+
+        <div class="panel">
+            <h3 style="margin-top:0;">📈 Grafik Sensor</h3>
+            <div style="height: 200px;"><canvas id="sensorChart"></canvas></div>
+            
+            <h3 style="margin: 15px 0 5px 0;">📋 Log Data</h3>
+            <div class="log-box" id="logs"></div>
+        </div>
+    </div>
+
+    <script>
+        // --- KONFIGURASI HIVEMQ (Sesuai Referensi Anda) ---
+        const MQTT_HOST = "broker.hivemq.com";
+        const MQTT_PORT = 8884; // Port WSS (Secure)
+        const MQTT_PATH = "/mqtt";
+        const MQTT_TOPIC = "project/gempa/data";
+        const CLIENT_ID = "Web_Geo_" + Math.random().toString(16).substr(2, 8);
+
+        let client;
+        let map, marker, chart;
+
+        // --- 1. SETUP UI ---
+        function initUI() {
+            // Setup Peta
+            map = L.map('map').setView([-6.200, 106.816], 13);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+            marker = L.marker([-6.200, 106.816]).addTo(map).bindPopup("Menunggu GPS...");
+
+            // Setup Grafik
+            const ctx = document.getElementById('sensorChart').getContext('2d');
+            chart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [
+                        { label: 'Suhu', borderColor: '#ef4444', data: [], tension: 0.4 },
+                        { label: 'Humi', borderColor: '#10b981', data: [], tension: 0.4 }
+                    ]
+                },
+                options: { 
+                    responsive: true, 
+                    maintainAspectRatio: false,
+                    plugins: { legend: { labels: { color: 'white' } } },
+                    scales: { y: { ticks: { color: 'white' } }, x: { ticks: { color: 'white' } } }
+                }
+            });
+        }
+
+        // --- 2. KONEKSI MQTT (Logika Referensi) ---
+        function connectMQTT() {
+            updateStatus("Menghubungkan...", "connecting");
+            
+            // Inisialisasi Paho Client (Format: Host, Port, Path, ClientID)
+            client = new Paho.MQTT.Client(MQTT_HOST, MQTT_PORT, MQTT_PATH, CLIENT_ID);
+
+            client.onConnectionLost = onConnectionLost;
+            client.onMessageArrived = onMessageArrived;
+
+            // Opsi Koneksi (Wajib useSSL: true untuk HiveMQ port 8884)
+            const options = {
+                useSSL: true, 
+                cleanSession: true,
+                onSuccess: onConnect,
+                onFailure: onFailure
+            };
+            
+            console.log(`Menghubungkan ke wss://${MQTT_HOST}:${MQTT_PORT}${MQTT_PATH}`);
+            client.connect(options);
+        }
+
+        function onConnect() {
+            console.log("MQTT Terhubung!");
+            updateStatus("Terhubung (HiveMQ SSL)", "connected");
+            client.subscribe(MQTT_TOPIC);
+        }
+
+        function onFailure(e) {
+            console.log("Koneksi Gagal", e);
+            updateStatus("Gagal Terhubung", "disconnected");
+            setTimeout(connectMQTT, 5000); // Coba lagi
+        }
+
+        function onConnectionLost(responseObject) {
+            if (responseObject.errorCode !== 0) {
+                console.log("Koneksi Putus:"+responseObject.errorMessage);
+                updateStatus("Terputus", "disconnected");
+                setTimeout(connectMQTT, 5000); // Reconnect otomatis
+            }
+        }
+
+        // --- 3. OLAH DATA DARI ESP32 ---
+        function onMessageArrived(message) {
+            try {
+                const payload = message.payloadString;
+                const data = JSON.parse(payload);
+                
+                updateDashboard(data);
+                addLog(`RX: T=${data.temp}, V=${data.vib}, GPS=${data.gps.fix}`);
+            } catch (e) {
+                console.error("JSON Error:", e);
+            }
+        }
+
+        function updateDashboard(data) {
+            // Update Angka
+            document.getElementById('valTemp').innerText = (data.temp || 0).toFixed(1) + " °C";
+            document.getElementById('valHum').innerText = (data.hum || 0).toFixed(0) + " %";
+            document.getElementById('valSat').innerText = data.gps.sat || 0;
+
+            // Update Status Getaran
+            const cardVib = document.getElementById('cardVib');
+            const valVib = document.getElementById('valVib');
+            
+            if (data.vib === 1) {
+                cardVib.classList.add('danger-alert');
+                valVib.innerText = "🚨 BAHAYA GEMPA!";
+                valVib.style.color = "#ef4444";
+            } else {
+                cardVib.classList.remove('danger-alert');
+                valVib.innerText = "AMAN";
+                valVib.style.color = "#10b981";
+            }
+
+            // Update Peta (Hanya jika GPS Fix)
+            if (data.gps.fix === 1) {
+                const pos = [data.gps.lat, data.gps.lng];
+                marker.setLatLng(pos).bindPopup(`Lat: ${data.gps.lat}, Lng: ${data.gps.lng}`).openPopup();
+                
+                // Jika gempa, zoom ke lokasi
+                if(data.vib === 1) map.setView(pos, 16);
+            }
+
+            // Update Grafik
+            const time = new Date().toLocaleTimeString();
+            chart.data.labels.push(time);
+            chart.data.datasets[0].data.push(data.temp);
+            chart.data.datasets[1].data.push(data.hum);
+            
+            if(chart.data.labels.length > 15) {
+                chart.data.labels.shift();
+                chart.data.datasets.forEach(d => d.data.shift());
+            }
+            chart.update();
+        }
+
+        // Helper UI
+        function updateStatus(text, className) {
+            const el = document.getElementById('mqttStatus');
+            el.innerText = text;
+            el.className = "status-badge " + className;
+        }
+
+        function addLog(msg) {
+            const box = document.getElementById('logs');
+            const div = document.createElement('div');
+            div.className = 'log-item';
+            div.innerText = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            box.insertBefore(div, box.firstChild);
+        }
+
+        // Start Program
+        window.onload = () => {
+            initUI();
+            connectMQTT();
+        };
+    </script>
+</body>
+</html>
